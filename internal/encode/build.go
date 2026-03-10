@@ -11,15 +11,39 @@ var allowedContainers = map[string]bool{
 	"mp4": true,
 	"mkv": true,
 	"mov": true,
+	"mp3": true,
+}
+
+// OutputMode defines how ffmpeg writes output streams.
+type OutputMode string
+
+const (
+	OutputModeMuxed     OutputMode = "muxed"
+	OutputModeAudioOnly OutputMode = "audio_only"
+	OutputModeVideoOnly OutputMode = "video_only"
+	OutputModeSplitAV   OutputMode = "split_av"
+)
+
+var allowedOutputModes = map[OutputMode]bool{
+	OutputModeMuxed:     true,
+	OutputModeAudioOnly: true,
+	OutputModeVideoOnly: true,
+	OutputModeSplitAV:   true,
 }
 
 // Options defines ffmpeg output/transcode parameters.
 type Options struct {
-	InputPath        string
-	OutputPath       string
-	Container        string
-	VideoEncoder     string
-	AudioMode        string
+	InputPath string
+
+	OutputMode      OutputMode
+	OutputPath      string
+	VideoOutputPath string
+	AudioOutputPath string
+	Container       string
+
+	VideoEncoder string
+	AudioMode    string
+
 	ClipStart        string
 	ClipDuration     string
 	VideoBitrateKbps string
@@ -31,39 +55,80 @@ func ValidateOptions(opts Options, availableEncoders map[string]bool) error {
 	if strings.TrimSpace(opts.InputPath) == "" {
 		return fmt.Errorf("input path is required")
 	}
-	if strings.TrimSpace(opts.OutputPath) == "" {
-		return fmt.Errorf("output path is required")
+
+	outputMode := normalizeOutputMode(opts.OutputMode)
+	if !allowedOutputModes[outputMode] {
+		return fmt.Errorf("unsupported output mode %q", opts.OutputMode)
 	}
+
 	container := strings.ToLower(strings.TrimSpace(opts.Container))
 	if !allowedContainers[container] {
 		return fmt.Errorf("unsupported container %q", opts.Container)
 	}
-
-	videoEncoder := strings.ToLower(strings.TrimSpace(opts.VideoEncoder))
-	if videoEncoder == "" {
-		return fmt.Errorf("video encoder is required")
-	}
-	if videoEncoder != "copy" && len(availableEncoders) > 0 && !availableEncoders[videoEncoder] {
-		return fmt.Errorf("video encoder %q is not available on this machine", videoEncoder)
+	if container == "mp3" && usesVideoStream(outputMode) {
+		return fmt.Errorf("container mp3 only supports audio-only output mode")
 	}
 
-	audioMode := strings.ToLower(strings.TrimSpace(opts.AudioMode))
-	if audioMode != "copy" && audioMode != "aac" {
-		return fmt.Errorf("unsupported audio mode %q", opts.AudioMode)
+	if outputMode == OutputModeSplitAV {
+		videoOutputPath := strings.TrimSpace(opts.VideoOutputPath)
+		audioOutputPath := strings.TrimSpace(opts.AudioOutputPath)
+		if videoOutputPath == "" {
+			return fmt.Errorf("video output path is required")
+		}
+		if audioOutputPath == "" {
+			return fmt.Errorf("audio output path is required")
+		}
+		if equivalentOutputPath(videoOutputPath, audioOutputPath) {
+			return fmt.Errorf("video output path and audio output path must be different")
+		}
+		if err := validateOutputPathExt(videoOutputPath, videoOutputExtension(container), "video output"); err != nil {
+			return err
+		}
+		if err := validateOutputPathExt(audioOutputPath, audioOutputExtension(container), "audio output"); err != nil {
+			return err
+		}
+	} else {
+		outputPath := strings.TrimSpace(opts.OutputPath)
+		if outputPath == "" {
+			return fmt.Errorf("output path is required")
+		}
+		if err := validateOutputPathExt(outputPath, primaryOutputExtension(outputMode, container), "output"); err != nil {
+			return err
+		}
 	}
-	videoBitrate, err := normalizeBitrateKbps(opts.VideoBitrateKbps)
-	if err != nil {
-		return fmt.Errorf("invalid video bitrate: %w", err)
+
+	if usesVideoStream(outputMode) {
+		videoEncoder := strings.ToLower(strings.TrimSpace(opts.VideoEncoder))
+		if videoEncoder == "" {
+			return fmt.Errorf("video encoder is required")
+		}
+		if videoEncoder != "copy" && len(availableEncoders) > 0 && !availableEncoders[videoEncoder] {
+			return fmt.Errorf("video encoder %q is not available on this machine", videoEncoder)
+		}
+		videoBitrate, err := normalizeBitrateKbps(opts.VideoBitrateKbps)
+		if err != nil {
+			return fmt.Errorf("invalid video bitrate: %w", err)
+		}
+		if videoEncoder == "copy" && videoBitrate != "" {
+			return fmt.Errorf("video bitrate requires video re-encode, current video mode is copy")
+		}
 	}
-	audioBitrate, err := normalizeBitrateKbps(opts.AudioBitrateKbps)
-	if err != nil {
-		return fmt.Errorf("invalid audio bitrate: %w", err)
-	}
-	if videoEncoder == "copy" && videoBitrate != "" {
-		return fmt.Errorf("video bitrate requires video re-encode, current video mode is copy")
-	}
-	if audioMode == "copy" && audioBitrate != "" {
-		return fmt.Errorf("audio bitrate requires audio re-encode, current audio mode is copy")
+
+	if usesAudioStream(outputMode) {
+		audioMode := normalizeAudioMode(opts.AudioMode)
+		if audioMode != "copy" && audioMode != "aac" && audioMode != "mp3" {
+			return fmt.Errorf("unsupported audio mode %q", opts.AudioMode)
+		}
+		if primaryOutputExtension(outputMode, container) == "mp3" && audioMode == "aac" {
+			return fmt.Errorf("audio mode aac cannot be used with mp3 output, use copy or mp3")
+		}
+		audioBitrate, err := normalizeBitrateKbps(opts.AudioBitrateKbps)
+		if err != nil {
+			return fmt.Errorf("invalid audio bitrate: %w", err)
+		}
+		if audioMode == "copy" && audioBitrate != "" {
+			return fmt.Errorf("audio bitrate requires audio re-encode, current audio mode is copy")
+		}
 	}
 
 	if err := validateTimeInput(opts.ClipStart, true); err != nil {
@@ -71,10 +136,6 @@ func ValidateOptions(opts Options, availableEncoders map[string]bool) error {
 	}
 	if err := validateTimeInput(opts.ClipDuration, false); err != nil {
 		return fmt.Errorf("invalid clip duration: %w", err)
-	}
-
-	if ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(opts.OutputPath)), "."); ext != "" && ext != container {
-		return fmt.Errorf("output extension .%s does not match selected container %s", ext, container)
 	}
 
 	return nil
@@ -85,19 +146,29 @@ func BuildArgs(opts Options) ([]string, []string, error) {
 	if strings.TrimSpace(opts.InputPath) == "" {
 		return nil, nil, fmt.Errorf("input path is required")
 	}
-	if strings.TrimSpace(opts.OutputPath) == "" {
-		return nil, nil, fmt.Errorf("output path is required")
+
+	outputMode := normalizeOutputMode(opts.OutputMode)
+	if !allowedOutputModes[outputMode] {
+		return nil, nil, fmt.Errorf("unsupported output mode %q", opts.OutputMode)
 	}
 
 	videoEncoder := strings.ToLower(strings.TrimSpace(opts.VideoEncoder))
-	audioMode := strings.ToLower(strings.TrimSpace(opts.AudioMode))
-	videoBitrate, err := normalizeBitrateKbps(opts.VideoBitrateKbps)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid video bitrate: %w", err)
+	audioMode := normalizeAudioMode(opts.AudioMode)
+	audioCodec := ffmpegAudioCodec(audioMode)
+	videoBitrate := ""
+	audioBitrate := ""
+	var err error
+	if usesVideoStream(outputMode) {
+		videoBitrate, err = normalizeBitrateKbps(opts.VideoBitrateKbps)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid video bitrate: %w", err)
+		}
 	}
-	audioBitrate, err := normalizeBitrateKbps(opts.AudioBitrateKbps)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid audio bitrate: %w", err)
+	if usesAudioStream(outputMode) {
+		audioBitrate, err = normalizeBitrateKbps(opts.AudioBitrateKbps)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid audio bitrate: %w", err)
+		}
 	}
 
 	args := []string{"-y"}
@@ -108,25 +179,162 @@ func BuildArgs(opts Options) ([]string, []string, error) {
 	if strings.TrimSpace(opts.ClipDuration) != "" {
 		args = append(args, "-t", strings.TrimSpace(opts.ClipDuration))
 	}
+	args = append(args, "-progress", "pipe:1", "-nostats")
 
-	args = append(args, "-map", "0")
-	args = append(args, "-c:v", videoEncoder)
-	if videoEncoder != "copy" && videoBitrate != "" {
-		args = append(args, "-b:v", videoBitrate+"k")
+	switch outputMode {
+	case OutputModeMuxed:
+		if strings.TrimSpace(opts.OutputPath) == "" {
+			return nil, nil, fmt.Errorf("output path is required")
+		}
+		args = append(args, "-map", "0")
+		args = append(args, "-c:v", videoEncoder)
+		if videoEncoder != "copy" && videoBitrate != "" {
+			args = append(args, "-b:v", videoBitrate+"k")
+		}
+		args = append(args, "-c:a", audioCodec)
+		if audioMode != "copy" && audioBitrate != "" {
+			args = append(args, "-b:a", audioBitrate+"k")
+		}
+		args = append(args, opts.OutputPath)
+	case OutputModeAudioOnly:
+		if strings.TrimSpace(opts.OutputPath) == "" {
+			return nil, nil, fmt.Errorf("output path is required")
+		}
+		args = append(args, "-map", "0:a", "-vn", "-c:a", audioCodec)
+		if audioMode != "copy" && audioBitrate != "" {
+			args = append(args, "-b:a", audioBitrate+"k")
+		}
+		args = append(args, opts.OutputPath)
+	case OutputModeVideoOnly:
+		if strings.TrimSpace(opts.OutputPath) == "" {
+			return nil, nil, fmt.Errorf("output path is required")
+		}
+		args = append(args, "-map", "0:v", "-an", "-c:v", videoEncoder)
+		if videoEncoder != "copy" && videoBitrate != "" {
+			args = append(args, "-b:v", videoBitrate+"k")
+		}
+		args = append(args, opts.OutputPath)
+	case OutputModeSplitAV:
+		videoOutputPath := strings.TrimSpace(opts.VideoOutputPath)
+		audioOutputPath := strings.TrimSpace(opts.AudioOutputPath)
+		if videoOutputPath == "" {
+			return nil, nil, fmt.Errorf("video output path is required")
+		}
+		if audioOutputPath == "" {
+			return nil, nil, fmt.Errorf("audio output path is required")
+		}
+		args = append(args, "-map", "0:v", "-an", "-c:v", videoEncoder)
+		if videoEncoder != "copy" && videoBitrate != "" {
+			args = append(args, "-b:v", videoBitrate+"k")
+		}
+		args = append(args, videoOutputPath)
+
+		args = append(args, "-map", "0:a", "-vn", "-c:a", audioCodec)
+		if audioMode != "copy" && audioBitrate != "" {
+			args = append(args, "-b:a", audioBitrate+"k")
+		}
+		args = append(args, audioOutputPath)
+	default:
+		return nil, nil, fmt.Errorf("unsupported output mode %q", outputMode)
 	}
-	args = append(args, "-c:a", audioMode)
-	if audioMode != "copy" && audioBitrate != "" {
-		args = append(args, "-b:a", audioBitrate+"k")
-	}
-	args = append(args, "-progress", "pipe:1", "-nostats", opts.OutputPath)
 
 	warnings := []string{}
 	if (strings.TrimSpace(opts.ClipStart) != "" || strings.TrimSpace(opts.ClipDuration) != "") &&
-		(videoEncoder == "copy" || audioMode == "copy") {
-		warnings = append(warnings, "剪辑精度受关键帧限制(Clip Accuracy Is Keyframe Limited) when copy is enabled.")
+		((usesVideoStream(outputMode) && videoEncoder == "copy") || (usesAudioStream(outputMode) && audioMode == "copy")) {
+		warnings = append(warnings, "Clip accuracy is keyframe-limited when stream copy is enabled.")
+	}
+	if !usesVideoStream(outputMode) &&
+		(strings.TrimSpace(opts.VideoBitrateKbps) != "" || (videoEncoder != "" && videoEncoder != "copy")) {
+		warnings = append(warnings, "Video settings are ignored in audio-only mode.")
+	}
+	if !usesAudioStream(outputMode) &&
+		(strings.TrimSpace(opts.AudioBitrateKbps) != "" || (audioMode != "" && audioMode != "copy")) {
+		warnings = append(warnings, "Audio settings are ignored in video-only mode.")
 	}
 
 	return args, warnings, nil
+}
+
+func normalizeOutputMode(mode OutputMode) OutputMode {
+	raw := strings.ToLower(strings.TrimSpace(string(mode)))
+	if raw == "" {
+		return OutputModeMuxed
+	}
+	return OutputMode(raw)
+}
+
+func normalizeAudioMode(mode string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		return "copy"
+	}
+	return mode
+}
+
+func ffmpegAudioCodec(mode string) string {
+	mode = normalizeAudioMode(mode)
+	switch mode {
+	case "mp3":
+		return "libmp3lame"
+	default:
+		return mode
+	}
+}
+
+func usesVideoStream(mode OutputMode) bool {
+	mode = normalizeOutputMode(mode)
+	return mode == OutputModeMuxed || mode == OutputModeVideoOnly || mode == OutputModeSplitAV
+}
+
+func usesAudioStream(mode OutputMode) bool {
+	mode = normalizeOutputMode(mode)
+	return mode == OutputModeMuxed || mode == OutputModeAudioOnly || mode == OutputModeSplitAV
+}
+
+func primaryOutputExtension(mode OutputMode, container string) string {
+	mode = normalizeOutputMode(mode)
+	if mode == OutputModeAudioOnly {
+		return audioOutputExtension(container)
+	}
+	return videoOutputExtension(container)
+}
+
+func videoOutputExtension(container string) string {
+	return strings.ToLower(strings.TrimSpace(container))
+}
+
+func audioOutputExtension(container string) string {
+	switch strings.ToLower(strings.TrimSpace(container)) {
+	case "mp3":
+		return "mp3"
+	case "mkv":
+		return "mka"
+	case "mov", "mp4":
+		return "m4a"
+	default:
+		return "m4a"
+	}
+}
+
+func validateOutputPathExt(outputPath string, expectedExt string, label string) error {
+	expectedExt = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(expectedExt), "."))
+	if expectedExt == "" {
+		return nil
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(outputPath)), ".")
+	if ext == "" || ext == expectedExt {
+		return nil
+	}
+	return fmt.Errorf("%s extension .%s does not match expected .%s", label, ext, expectedExt)
+}
+
+func equivalentOutputPath(left string, right string) bool {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if left == "" || right == "" {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(left), filepath.Clean(right))
 }
 
 func validateTimeInput(raw string, allowZero bool) error {

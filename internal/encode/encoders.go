@@ -74,7 +74,17 @@ func VideoEncoderOptions(available map[string]bool, hwPreference []string) []str
 
 // AudioModeOptions returns selectable audio modes.
 func AudioModeOptions() []string {
-	return []string{"copy", "aac"}
+	return []string{"copy", "aac", "mp3"}
+}
+
+// OutputModeOptions returns selectable output target modes.
+func OutputModeOptions() []string {
+	return []string{
+		string(OutputModeMuxed),
+		string(OutputModeAudioOnly),
+		string(OutputModeVideoOnly),
+		string(OutputModeSplitAV),
+	}
 }
 
 // IsHardwareEncoder reports whether encoder uses vendor hardware acceleration.

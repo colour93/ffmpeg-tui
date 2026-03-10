@@ -7,6 +7,7 @@
 - 通过 `os/exec` 启动 ffmpeg / ffprobe
 - 输入本地路径或流地址后自动执行 ffprobe 并展示源信息
 - 支持输出容器、视频编码、音频模式配置
+- 支持输出模式切换：音视频合并、仅音频、仅视频、音视频分离双文件
 - 支持高级参数中的剪辑与码率设置
 - 支持硬件编码器
 
@@ -47,6 +48,7 @@ go build -o ffmpeg-tui \
   "default_container": "mp4",
   "default_video_encoder": "copy",
   "default_audio_mode": "copy",
+  "default_output_mode": "muxed",
   "hwaccel_preference": ["nvidia", "amd", "intel", "cpu"]
 }
 ```

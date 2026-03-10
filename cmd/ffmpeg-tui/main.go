@@ -9,6 +9,7 @@ import (
 	"ffmpeg-tui/internal/app"
 	"ffmpeg-tui/internal/buildinfo"
 	"ffmpeg-tui/internal/config"
+	"ffmpeg-tui/internal/encode"
 	"ffmpeg-tui/internal/execx"
 	"ffmpeg-tui/internal/ui"
 )
@@ -46,11 +47,13 @@ func main() {
 		AvailableEncoders:   boot.AvailableEncoders,
 		VideoOptions:        boot.VideoOptions,
 		AudioOptions:        boot.AudioOptions,
-		Containers:          []string{"mp4", "mkv", "mov"},
+		OutputModes:         encode.OutputModeOptions(),
+		Containers:          []string{"mp4", "mkv", "mov", "mp3"},
 		DefaultOutputDir:    boot.Config.DefaultOutputDir,
 		DefaultContainer:    boot.Config.DefaultContainer,
 		DefaultVideoEncoder: boot.Config.DefaultVideoEncoder,
 		DefaultAudioMode:    boot.Config.DefaultAudioMode,
+		DefaultOutputMode:   boot.Config.DefaultOutputMode,
 		InitialInput:        boot.InitialInput,
 		Language:            lang,
 		AppVersion:          buildinfo.Version,

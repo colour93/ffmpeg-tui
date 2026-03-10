@@ -40,6 +40,7 @@ const (
 	editClipStart
 	editClipDuration
 	editOutputPath
+	editAudioOutputPath
 	editVideoBitrate
 	editAudioBitrate
 )
@@ -105,12 +106,14 @@ type Dependencies struct {
 
 	VideoOptions []string
 	AudioOptions []string
+	OutputModes  []string
 	Containers   []string
 
 	DefaultOutputDir    string
 	DefaultContainer    string
 	DefaultVideoEncoder string
 	DefaultAudioMode    string
+	DefaultOutputMode   string
 
 	InitialInput string
 	Language     string
@@ -138,12 +141,15 @@ type Model struct {
 	selectedContainer int
 	selectedVideo     int
 	selectedAudio     int
+	selectedOutput    int
 
 	clipStart        string
 	clipDuration     string
 	videoBitrateKbps string
 	audioBitrateKbps string
 	outputPath       string
+	videoOutputPath  string
+	audioOutputPath  string
 	warnings         []string
 
 	progressTime   string
@@ -169,6 +175,9 @@ func NewModel(deps Dependencies) *Model {
 	if len(deps.AudioOptions) == 0 {
 		deps.AudioOptions = []string{"copy", "aac"}
 	}
+	if len(deps.OutputModes) == 0 {
+		deps.OutputModes = encode.OutputModeOptions()
+	}
 	if strings.TrimSpace(deps.DefaultOutputDir) == "" {
 		deps.DefaultOutputDir = "."
 	}
@@ -191,6 +200,7 @@ func NewModel(deps Dependencies) *Model {
 		selectedContainer: indexOf(deps.Containers, strings.ToLower(strings.TrimSpace(deps.DefaultContainer))),
 		selectedVideo:     indexOf(deps.VideoOptions, strings.ToLower(strings.TrimSpace(deps.DefaultVideoEncoder))),
 		selectedAudio:     indexOf(deps.AudioOptions, strings.ToLower(strings.TrimSpace(deps.DefaultAudioMode))),
+		selectedOutput:    indexOf(deps.OutputModes, strings.ToLower(strings.TrimSpace(deps.DefaultOutputMode))),
 
 		width:  120,
 		height: 40,
@@ -207,6 +217,12 @@ func NewModel(deps Dependencies) *Model {
 	}
 	if model.selectedAudio < 0 {
 		model.selectedAudio = 0
+	}
+	if model.selectedOutput < 0 {
+		model.selectedOutput = indexOf(deps.OutputModes, string(encode.OutputModeMuxed))
+		if model.selectedOutput < 0 {
+			model.selectedOutput = 0
+		}
 	}
 
 	return model
@@ -348,11 +364,7 @@ func (m *Model) updateProbing(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeTab = tabTarget
 		m.optionErr = ""
 		m.runErr = ""
-		if strings.TrimSpace(m.outputPath) == "" {
-			m.outputPath = defaultOutputPath(m.sourcePath, m.deps.DefaultOutputDir, m.currentContainer())
-		} else {
-			m.outputPath = ensureExtension(m.outputPath, m.currentContainer())
-		}
+		m.ensureOutputPathsForMode()
 		return m, nil
 	}
 	return m, nil
@@ -410,7 +422,12 @@ func (m *Model) updateTargetTab(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "c":
 		m.selectedContainer = (m.selectedContainer + 1) % len(m.deps.Containers)
-		m.outputPath = ensureExtension(m.outputPath, m.currentContainer())
+		m.ensureOutputExtensions()
+		m.optionErr = ""
+		return m, nil
+	case "m":
+		m.selectedOutput = (m.selectedOutput + 1) % len(m.deps.OutputModes)
+		m.ensureOutputPathsForMode()
 		m.optionErr = ""
 		return m, nil
 	case "v":
@@ -422,7 +439,16 @@ func (m *Model) updateTargetTab(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.optionErr = ""
 		return m, nil
 	case "o":
-		m.beginEdit(editOutputPath, m.outputPath, m.t("placeholder.output_path"))
+		if m.currentOutputMode() == string(encode.OutputModeSplitAV) {
+			m.beginEdit(editOutputPath, m.canonicalOutputPath(m.videoOutputPath, m.videoOutputPath), m.t("placeholder.video_output_path"))
+		} else {
+			m.beginEdit(editOutputPath, m.canonicalOutputPath(m.outputPath, m.outputPath), m.t("placeholder.output_path"))
+		}
+		return m, nil
+	case "p":
+		if m.currentOutputMode() == string(encode.OutputModeSplitAV) {
+			m.beginEdit(editAudioOutputPath, m.canonicalOutputPath(m.audioOutputPath, m.audioOutputPath), m.t("placeholder.audio_output_path"))
+		}
 		return m, nil
 	default:
 		return m, nil
@@ -463,10 +489,28 @@ func (m *Model) updateEditor(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case editClipDuration:
 				m.clipDuration = value
 			case editOutputPath:
-				if value == "" {
-					value = defaultOutputPath(m.sourcePath, m.deps.DefaultOutputDir, m.currentContainer())
+				mode := m.currentOutputMode()
+				defaults := defaultModeOutputPaths(m.sourcePath, m.deps.DefaultOutputDir, m.currentContainer(), mode)
+				if mode == string(encode.OutputModeSplitAV) {
+					if value == "" {
+						value = defaults.VideoPath
+					}
+					value = ensureExtension(value, m.currentContainer())
+					m.videoOutputPath = m.canonicalOutputPath(value, m.videoOutputPath)
+				} else {
+					if value == "" {
+						value = defaults.PrimaryPath
+					}
+					value = ensureExtension(value, primaryOutputExtension(mode, m.currentContainer()))
+					m.outputPath = m.canonicalOutputPath(value, m.outputPath)
 				}
-				m.outputPath = ensureExtension(value, m.currentContainer())
+			case editAudioOutputPath:
+				if value == "" {
+					defaults := defaultModeOutputPaths(m.sourcePath, m.deps.DefaultOutputDir, m.currentContainer(), m.currentOutputMode())
+					value = defaults.AudioPath
+				}
+				value = ensureExtension(value, audioOutputExtension(m.currentContainer()))
+				m.audioOutputPath = m.canonicalOutputPath(value, m.audioOutputPath)
 			case editVideoBitrate:
 				m.videoBitrateKbps = value
 			case editAudioBitrate:
@@ -577,6 +621,8 @@ func (m *Model) updateDone(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.clipStart = ""
 			m.clipDuration = ""
 			m.outputPath = ""
+			m.videoOutputPath = ""
+			m.audioOutputPath = ""
 			m.videoBitrateKbps = ""
 			m.audioBitrateKbps = ""
 			m.input.SetValue("")
@@ -909,9 +955,16 @@ func (m *Model) viewTargetPane() string {
 	var lines []string
 	lines = append(lines, m.t("target.title"))
 	lines = append(lines, m.tf("target.container", m.currentContainer()))
+	lines = append(lines, m.tf("target.output_mode", m.outputModeLabel()))
 	lines = append(lines, m.tf("target.video_encoder", m.currentVideo()))
 	lines = append(lines, m.tf("target.audio_mode", m.currentAudio()))
-	lines = append(lines, m.tf("target.output", safeValue(m.outputPath)))
+	if m.currentOutputMode() == string(encode.OutputModeSplitAV) {
+		lines = append(lines, m.tf("target.video_output", safeValue(m.videoOutputPath)))
+		lines = append(lines, m.tf("target.audio_output", safeValue(m.audioOutputPath)))
+		lines = append(lines, m.t("target.edit_audio_output"))
+	} else {
+		lines = append(lines, m.tf("target.output", safeValue(m.outputPath)))
+	}
 	lines = append(lines, m.t("target.actions"))
 	lines = append(lines, m.t("target.run"))
 	lines = append(lines, m.t("target.back_input"))
@@ -1077,13 +1130,17 @@ func (m *Model) previewCommand() (string, []string, error) {
 
 func (m *Model) currentEncodeOptions() encode.Options {
 	return encode.Options{
-		InputPath:        m.sourcePath,
-		OutputPath:       strings.TrimSpace(m.outputPath),
-		Container:        m.currentContainer(),
-		VideoEncoder:     m.currentVideo(),
-		AudioMode:        m.currentAudio(),
-		ClipStart:        m.clipStart,
-		ClipDuration:     m.clipDuration,
+		InputPath:       m.sourcePath,
+		OutputMode:      encode.OutputMode(m.currentOutputMode()),
+		OutputPath:      strings.TrimSpace(m.outputPath),
+		VideoOutputPath: strings.TrimSpace(m.videoOutputPath),
+		AudioOutputPath: strings.TrimSpace(m.audioOutputPath),
+		Container:       m.currentContainer(),
+		VideoEncoder:    m.currentVideo(),
+		AudioMode:       m.currentAudio(),
+		ClipStart:       m.clipStart,
+		ClipDuration:    m.clipDuration,
+
 		VideoBitrateKbps: m.videoBitrateKbps,
 		AudioBitrateKbps: m.audioBitrateKbps,
 	}
@@ -1110,6 +1167,72 @@ func (m *Model) currentAudio() string {
 	return m.deps.AudioOptions[m.selectedAudio%len(m.deps.AudioOptions)]
 }
 
+func (m *Model) currentOutputMode() string {
+	if len(m.deps.OutputModes) == 0 {
+		return string(encode.OutputModeMuxed)
+	}
+	mode := strings.ToLower(strings.TrimSpace(m.deps.OutputModes[m.selectedOutput%len(m.deps.OutputModes)]))
+	if mode == "" {
+		return string(encode.OutputModeMuxed)
+	}
+	return mode
+}
+
+func (m *Model) outputModeLabel() string {
+	switch m.currentOutputMode() {
+	case string(encode.OutputModeMuxed):
+		return m.t("output_mode.muxed")
+	case string(encode.OutputModeAudioOnly):
+		return m.t("output_mode.audio_only")
+	case string(encode.OutputModeVideoOnly):
+		return m.t("output_mode.video_only")
+	case string(encode.OutputModeSplitAV):
+		return m.t("output_mode.split_av")
+	default:
+		return m.currentOutputMode()
+	}
+}
+
+func (m *Model) ensureOutputPathsForMode() {
+	container := m.currentContainer()
+	mode := m.currentOutputMode()
+	defaults := defaultModeOutputPaths(m.sourcePath, m.deps.DefaultOutputDir, container, mode)
+
+	switch mode {
+	case string(encode.OutputModeSplitAV):
+		if strings.TrimSpace(m.videoOutputPath) == "" {
+			m.videoOutputPath = defaults.VideoPath
+		} else {
+			m.videoOutputPath = m.canonicalOutputPath(ensureExtension(m.videoOutputPath, container), m.videoOutputPath)
+		}
+		if strings.TrimSpace(m.audioOutputPath) == "" {
+			m.audioOutputPath = defaults.AudioPath
+		} else {
+			m.audioOutputPath = m.canonicalOutputPath(ensureExtension(m.audioOutputPath, audioOutputExtension(container)), m.audioOutputPath)
+		}
+	default:
+		if strings.TrimSpace(m.outputPath) == "" {
+			m.outputPath = defaults.PrimaryPath
+		} else {
+			m.outputPath = m.canonicalOutputPath(ensureExtension(m.outputPath, primaryOutputExtension(mode, container)), m.outputPath)
+		}
+	}
+}
+
+func (m *Model) ensureOutputExtensions() {
+	container := m.currentContainer()
+	mode := m.currentOutputMode()
+	if strings.TrimSpace(m.outputPath) != "" {
+		m.outputPath = m.canonicalOutputPath(ensureExtension(m.outputPath, primaryOutputExtension(mode, container)), m.outputPath)
+	}
+	if strings.TrimSpace(m.videoOutputPath) != "" {
+		m.videoOutputPath = m.canonicalOutputPath(ensureExtension(m.videoOutputPath, container), m.videoOutputPath)
+	}
+	if strings.TrimSpace(m.audioOutputPath) != "" {
+		m.audioOutputPath = m.canonicalOutputPath(ensureExtension(m.audioOutputPath, audioOutputExtension(container)), m.audioOutputPath)
+	}
+}
+
 func (m *Model) nextTab() {
 	m.activeTab = workspaceTab((int(m.activeTab) + 1) % int(tabCount))
 }
@@ -1132,16 +1255,53 @@ func (m *Model) durationLabel() string {
 	return fmt.Sprintf("%.2fs", m.mediaInfo.Duration)
 }
 
-func defaultOutputPath(sourcePath string, outputDir string, container string) string {
+type outputPathDefaults struct {
+	PrimaryPath string
+	VideoPath   string
+	AudioPath   string
+}
+
+func defaultModeOutputPaths(sourcePath string, outputDir string, container string, mode string) outputPathDefaults {
 	base := sourceBaseName(sourcePath)
 	if base == "" {
 		base = "output"
 	}
-	if strings.TrimSpace(outputDir) == "" {
-		outputDir = "."
+	outputDir = resolveOutputDir(sourcePath, outputDir)
+	audioExt := audioOutputExtension(container)
+	primaryExt := primaryOutputExtension(mode, container)
+
+	defaults := outputPathDefaults{
+		PrimaryPath: filepath.Join(outputDir, fmt.Sprintf("%s_out.%s", base, primaryExt)),
+		VideoPath:   filepath.Join(outputDir, fmt.Sprintf("%s_video.%s", base, container)),
+		AudioPath:   filepath.Join(outputDir, fmt.Sprintf("%s_audio.%s", base, audioExt)),
 	}
-	fileName := fmt.Sprintf("%s_out.%s", base, container)
-	return filepath.Join(outputDir, fileName)
+
+	return defaults
+}
+
+func defaultOutputPath(sourcePath string, outputDir string, container string) string {
+	return defaultModeOutputPaths(sourcePath, outputDir, container, string(encode.OutputModeMuxed)).PrimaryPath
+}
+
+func primaryOutputExtension(mode string, container string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == string(encode.OutputModeAudioOnly) {
+		return audioOutputExtension(container)
+	}
+	return strings.ToLower(strings.TrimSpace(container))
+}
+
+func audioOutputExtension(container string) string {
+	switch strings.ToLower(strings.TrimSpace(container)) {
+	case "mp3":
+		return "mp3"
+	case "mkv":
+		return "mka"
+	case "mov", "mp4":
+		return "m4a"
+	default:
+		return "m4a"
+	}
 }
 
 func sourceBaseName(sourcePath string) string {
@@ -1192,16 +1352,103 @@ func sanitizeName(raw string) string {
 	return raw
 }
 
-func ensureExtension(path string, container string) string {
+func ensureExtension(path string, extension string) string {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return ""
 	}
-	ext := filepath.Ext(path)
-	if ext == "" {
-		return path + "." + container
+	extension = strings.TrimSpace(extension)
+	if extension == "" {
+		return path
 	}
-	return strings.TrimSuffix(path, ext) + "." + container
+	currentExt := filepath.Ext(path)
+	if currentExt == "" {
+		return path + "." + extension
+	}
+	return strings.TrimSuffix(path, currentExt) + "." + extension
+}
+
+func (m *Model) canonicalOutputPath(path string, currentPath string) string {
+	path = strings.TrimSpace(path)
+	if path == "" || isSpecialOutputTarget(path) {
+		return path
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+
+	baseDir := ""
+	currentPath = strings.TrimSpace(currentPath)
+	if currentPath != "" && !isSpecialOutputTarget(currentPath) {
+		if filepath.IsAbs(currentPath) {
+			baseDir = filepath.Dir(currentPath)
+		} else {
+			baseDir = filepath.Dir(filepath.Join(resolveOutputDir(m.sourcePath, m.deps.DefaultOutputDir), currentPath))
+		}
+	}
+	if baseDir == "" {
+		baseDir = resolveOutputDir(m.sourcePath, m.deps.DefaultOutputDir)
+	}
+
+	return filepath.Clean(filepath.Join(baseDir, path))
+}
+
+func resolveOutputDir(sourcePath string, outputDir string) string {
+	outputDir = strings.TrimSpace(outputDir)
+	if outputDir == "" || outputDir == "." {
+		if dir, ok := sourceLocalDir(sourcePath); ok {
+			return dir
+		}
+		if outputDir == "" {
+			outputDir = "."
+		}
+	}
+	if isSpecialOutputTarget(outputDir) {
+		return outputDir
+	}
+	if filepath.IsAbs(outputDir) {
+		return filepath.Clean(outputDir)
+	}
+	abs, err := filepath.Abs(outputDir)
+	if err != nil {
+		return filepath.Clean(outputDir)
+	}
+	return filepath.Clean(abs)
+}
+
+func sourceLocalDir(sourcePath string) (string, bool) {
+	sourcePath = strings.TrimSpace(sourcePath)
+	if sourcePath == "" || isRemoteSource(sourcePath) || isSpecialOutputTarget(sourcePath) {
+		return "", false
+	}
+
+	if !filepath.IsAbs(sourcePath) {
+		abs, err := filepath.Abs(sourcePath)
+		if err != nil {
+			return "", false
+		}
+		sourcePath = abs
+	}
+
+	dir := filepath.Dir(sourcePath)
+	if strings.TrimSpace(dir) == "" || dir == "." {
+		return "", false
+	}
+	return filepath.Clean(dir), true
+}
+
+func isSpecialOutputTarget(path string) bool {
+	lower := strings.ToLower(strings.TrimSpace(path))
+	if lower == "" {
+		return false
+	}
+	if lower == "-" {
+		return true
+	}
+	if strings.Contains(lower, "://") {
+		return true
+	}
+	return strings.HasPrefix(lower, "pipe:") || strings.HasPrefix(lower, "fd:")
 }
 
 func (m *Model) validateInputPath(path string) error {

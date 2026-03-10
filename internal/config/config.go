@@ -13,6 +13,7 @@ const (
 	DefaultContainer    = "mp4"
 	DefaultVideoEncoder = "copy"
 	DefaultAudioMode    = "copy"
+	DefaultOutputMode   = "muxed"
 )
 
 var defaultHWAccelPreference = []string{"nvidia", "amd", "intel", "cpu"}
@@ -25,6 +26,7 @@ type Config struct {
 	DefaultContainer    string   `json:"default_container"`
 	DefaultVideoEncoder string   `json:"default_video_encoder"`
 	DefaultAudioMode    string   `json:"default_audio_mode"`
+	DefaultOutputMode   string   `json:"default_output_mode"`
 	HWAccelPreference   []string `json:"hwaccel_preference"`
 }
 
@@ -41,6 +43,7 @@ func Defaults() Config {
 		DefaultContainer:    DefaultContainer,
 		DefaultVideoEncoder: DefaultVideoEncoder,
 		DefaultAudioMode:    DefaultAudioMode,
+		DefaultOutputMode:   DefaultOutputMode,
 		HWAccelPreference:   append([]string(nil), defaultHWAccelPreference...),
 	}
 }
@@ -105,10 +108,14 @@ func Normalize(cfg Config) Config {
 	if strings.TrimSpace(cfg.DefaultAudioMode) == "" {
 		cfg.DefaultAudioMode = DefaultAudioMode
 	}
+	if strings.TrimSpace(cfg.DefaultOutputMode) == "" {
+		cfg.DefaultOutputMode = DefaultOutputMode
+	}
 
 	cfg.DefaultContainer = strings.ToLower(strings.TrimSpace(cfg.DefaultContainer))
 	cfg.DefaultVideoEncoder = strings.ToLower(strings.TrimSpace(cfg.DefaultVideoEncoder))
 	cfg.DefaultAudioMode = strings.ToLower(strings.TrimSpace(cfg.DefaultAudioMode))
+	cfg.DefaultOutputMode = strings.ToLower(strings.TrimSpace(cfg.DefaultOutputMode))
 	cfg.FFmpegPath = strings.TrimSpace(cfg.FFmpegPath)
 	cfg.FFprobePath = strings.TrimSpace(cfg.FFprobePath)
 
